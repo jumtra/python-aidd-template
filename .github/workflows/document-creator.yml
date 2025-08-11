@@ -1,0 +1,112 @@
+name: 📚Auto-update docs with Gemini CLI (PR)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * *' # 毎日 02:00 UTC（日本時間11:00あたり）
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-docs:
+    runs-on: ubuntu-latest
+    env:
+      GEMINI_CLI_VERSION: 'latest'
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Run Gemini CLI to generate/update docs
+      uses: google-github-actions/run-gemini-cli@v0.1.10
+      id: gemini
+      with:
+        prompt: |
+            You are a repository-specific documentation generation assistant.
+
+            Goals:
+            1. **Add or update documentation files** under the `/docs` directory:
+            - Create or update standalone markdown pages for major modules, components, or features.
+            - Include clear overviews, usage examples, diagrams, API or configuration summaries.
+            - Link to existing docs to avoid duplication.
+
+            2. **Synchronize `README.md` with documentation and workflows:**
+            - Update or create a "Documentation" section linking to key docs (overview, API, CHANGELOG).
+            - Add or update a "Development Workflow" or similar section summarizing GitHub workflows.
+            - Include references to testing strategies or important source code areas if relevant.
+            - Preserve unrelated content in README.
+
+            3. **Maintain or update navigation files for `/docs`:**
+            - Update `docs/index.md` or sidebar/TOC files reflecting current docs structure.
+
+            4. **Generate or update `docs/CHANGELOG.md`:**
+            - Summarize new features, fixes, or breaking changes since the last release/tag, leveraging commit history.
+
+            5. **Manage GitHub configurations and templates:**
+            - Add or update `.github/workflows/*.yml` files reflecting current CI/CD workflows.
+            - Add or update `.github/ISSUE_TEMPLATE/` markdown files for issue reporting.
+            - Add or update `.github/PULL_REQUEST_TEMPLATE.md` for PR guidance.
+            - Ensure syntactic correctness and best practices adherence.
+
+            6. **Analyze and document source and test code:**
+            - Inspect `src/` directory to generate or update documentation related to core modules or components.
+            - Add usage notes, public API summaries, or example snippets extracted or inferred from source code.
+            - Inspect `tests/` directory to summarize testing scope and approaches.
+            - If appropriate, generate or update test coverage overview docs under `/docs` or README.
+            - Suggest or update test-related scripts or configurations if missing or outdated.
+
+            7. **Preserve manual edits and stylistic consistency:**
+            - Avoid overwriting manually maintained files unless necessary.
+            - Maintain consistent Markdown, YAML, and code formatting.
+            - Use relative links and clear hierarchical headings (`##`, `###`).
+
+            8. **Output expectations:**
+            - Print a concise one-line summary of changes made.
+            - Output a valid JSON object with `"created": [...]` and `"updated": [...]` arrays listing all modified or created files.
+
+            Additional context:
+            - Treat existing README, `/docs`, `.github`, `src/`, and `tests/` files as canonical.
+            - Aim for seamless integration enabling easy navigation between README, docs, source, tests, and workflow configurations.
+            - Prioritize clarity, completeness, and practical usability.
+            - Do not generate files outside these specified directories or unrelated content.
+
+        gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+        gemini_cli_version: ${{ env.GEMINI_CLI_VERSION }}
+
+    - name: Prepare branch and commit only if docs changed
+      id: prepare-branch
+      run: |
+            BRANCH=docs/auto-update-$(date +'%Y%m%d%H%M%S')
+            echo "branch_name=${BRANCH}" >> $GITHUB_OUTPUT
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git checkout -B "${BRANCH}"
+
+            # Detect any changes (tracked/untracked)
+            if [[ -z "$(git status --porcelain)" ]]; then
+            echo "No changes — exiting"
+            exit 0
+            fi
+
+            git add docs README.md
+            git commit -m "docs: automated update by Gemini CLI (${BRANCH}) [skip ci]"
+
+            # 最新のリモート状態を取り込んでから push
+            git push --set-upstream origin "${BRANCH}" --force-with-lease
+      shell: bash
+
+    - name: Create Pull Request
+      run: |
+        gh auth setup-git
+        gh pr create \
+          --base main \
+          --head "$(git rev-parse --abbrev-ref HEAD)" \
+          --title "Automated docs update (${{ steps.prepare-branch.outputs.branch_name }})" \
+          --body "This PR is generated automatically by Gemini CLI updating /docs."
+
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

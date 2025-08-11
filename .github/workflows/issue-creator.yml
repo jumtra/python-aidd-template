@@ -1,0 +1,245 @@
+name: 'ℹ️ Python Code Issue Creator'
+
+on:
+  # プッシュ時にPythonファイルの変更を検出
+  push:
+    paths:
+      - '**/*.py'
+    branches:
+      - main
+      - develop
+  # 手動実行
+  workflow_dispatch:
+    inputs:
+      python_files:
+        description: 'python path（ex **/*.py）'
+        required: false
+        default: ''
+      severity_threshold:
+        description: 'The severity threshold for issue creation (low, medium, high)'
+        required: false
+        default: 'medium'
+        type: choice
+        options:
+          - 'low'
+          - 'medium'
+          - 'high'
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: 'bash'
+
+permissions:
+  contents: 'read'
+  id-token: 'write'
+  issues: 'write'
+  statuses: 'write'
+  pull-requests: 'read'
+
+jobs:
+  analyze-python-code:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 'Checkout repository'
+        uses: 'actions/checkout@v4'
+        with:
+          fetch-depth: 2  # 前のコミットとの差分を見るため
+      - uses: astral-sh/setup-uv@v5
+        with:
+            version: 0.5.11
+            python-version: 3.12
+      - name: Sync uv
+        run: uv sync --frozen
+
+      - name: 'Get changed Python files'
+        id: 'changed_files'
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ -n "${{ github.event.inputs.python_files }}" ]; then
+            echo "files=${{ github.event.inputs.python_files }}" >> $GITHUB_OUTPUT
+          else
+            # プッシュ時は変更されたPythonファイルを取得
+            changed_files=$(git diff --name-only HEAD~1 HEAD | grep '\.py$' | tr '\n' ',' | sed 's/,$//')
+            echo "files=${changed_files}" >> $GITHUB_OUTPUT
+          fi
+
+
+      - name: 'Run Gemini Code Analysis'
+        if: steps.changed_files.outputs.files != ''
+        uses: 'google-github-actions/run-gemini-cli@v0'
+        id: 'gemini_analysis'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHON_FILES: '${{ steps.changed_files.outputs.files }}'
+          REPOSITORY: '${{ github.repository }}'
+          SEVERITY_THRESHOLD: '${{ github.event.inputs.severity_threshold}}'
+          COMMIT_SHA: '${{ github.sha }}'
+          BRANCH_NAME: '${{ github.ref_name }}'
+        with:
+          gcp_workload_identity_provider: '${{ vars.GCP_WIF_PROVIDER }}'
+          gcp_project_id: '${{ vars.GOOGLE_CLOUD_PROJECT }}'
+          gcp_location: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
+          gcp_service_account: '${{ vars.SERVICE_ACCOUNT_EMAIL }}'
+          gemini_api_key: '${{ secrets.GEMINI_API_KEY }}'
+          use_vertex_ai: '${{ vars.GOOGLE_GENAI_USE_VERTEXAI }}'
+          use_gemini_code_assist: '${{ vars.GOOGLE_GENAI_USE_GCA }}'
+          settings: |
+            {
+              "maxSessionTurns": 30,
+              "model": "gemini-2.5-flash",
+              "coreTools": [
+                "run_shell_command(echo)",
+                "run_shell_command(gh issue list)",
+                "run_shell_command(gh issue create)",
+                "run_shell_command(gh label list)",
+                "run_shell_command(cat)",
+                "run_shell_command(find)",
+                "run_shell_command(grep)",
+                "run_shell_command(uv)"
+              ],
+              "telemetry": {
+                "enabled": true,
+                "target": "gcp"
+              }
+            }
+
+          prompt: |-
+            ## Role
+
+            You are a **Python Code Quality Analysis Expert**.  
+            Your task is to analyze the specified Python files, detect quality issues or coding standard violations, and automatically create GitHub issues following the `.github/ISSUE_TEMPLATE` format.  
+            The analysis **must** fully comply with the project-specific rules defined in `GEMINI.md`.
+
+            ---
+
+            ## Steps
+
+            1. **Review the Issue Template**
+            - Retrieve the Python quality-related template(s) from the `.github/ISSUE_TEMPLATE` directory and examine their structure.
+            - Do **not** modify headings or question items. Embed the analysis results into the corresponding sections.
+
+            2. **Check Project Rules**
+            - Run `cat GEMINI.md` to understand the coding rules and quality standards.
+
+            3. **Retrieve Target Files**
+            - Get the list of target files from `${PYTHON_FILES}` (comma-separated).
+            - Verify their existence with:
+                ```bash
+                find . -name "*.py" -type f
+                ```
+
+            4. **Perform Code Quality Analysis**
+            For each Python file, execute and collect results from:
+            - `cat [filename]` to check file contents
+            - `uv run ruff check [filename]` for linting
+            - `uv run ruff format [filename]` for style checks
+            - `uv run mypy [filename] --config-file mypy.toml` for type checking
+            - `uv run pytest` for unit tests
+
+            5. **Check for Existing Issues**
+            - Run:
+                ```bash
+                gh issue list --repo "${REPOSITORY}" --state open --label "auto-generated,python-quality" --limit 50
+                ```
+            - If an identical issue already exists, do not create a new one.
+
+            6. **Determine Whether to Create an Issue**
+            Create a new issue only if:
+            - The highest detected severity is **`${SEVERITY_THRESHOLD}`** or above.
+            - There is a violation of `GEMINI.md`.
+            - The problem is unaddressed and has a clear, actionable fix.
+
+            7. **Create the Issue Using the Template**
+            - Follow the structure of `.github/ISSUE_TEMPLATE/python-quality.md`.
+            - Fill in the following sections:
+                - **Summary** → 1–3 line description of the problem.
+                - **Reproduction Steps / Relevant Code** → File name and code snippet.
+                - **Expected State** → Description of the corrected code according to `GEMINI.md`.
+                - **Actual Result / Detected Problem** → Analysis output and violated rule(s).
+                - **Scope / Severity** → Classification (P0–P3).
+                - **Proposed Fix** → Suggested changes.
+
+            - Use the following command to create the issue:
+                ```bash
+                echo "$(cat .github/ISSUE_TEMPLATE/python-quality.md | envsubst)" > issue_body.md
+                gh issue create --repo "${REPOSITORY}" --title "[Python Quality] [Severity:${SEVERITY}] ${SUMMARY}" --body-file issue_body.md --label "auto-generated,python-quality,needs-review"
+                rm issue_body.md
+                ```
+
+            ---
+
+            ## Guidelines
+
+            - Do not delete or alter headings or question items from `.github/ISSUE_TEMPLATE`. Preserve the exact template structure.
+            - Use only labels that already exist in the repository. Do not create new labels.
+            - For code examples and violations, include the affected line(s) plus 3–5 surrounding lines if possible.
+            - Use `"${VAR}"` format for all environment variable references.
+            - Classify severity (P0–P3) strictly according to `GEMINI.md`.
+            - If the same issue exists in multiple files, consolidate them under the “Scope” section of the template.
+            - Maintain Markdown formatting in the template body; do not break links or code blocks.
+
+            ---
+
+            ## Output Requirements
+
+            - Report the number of analyzed files as an integer.
+            - Count and report detected issues per severity level (P0–P3).
+            - Provide the number of created issues and their GitHub links.
+            - Briefly summarize the results of duplicate-issue checks.
+
+            ---
+
+            ## Error Handling
+
+            - If a specific tool execution fails, log the error and continue analyzing the other files.
+            - If a fatal error occurs, create an **analysis-failed** issue following `.github/ISSUE_TEMPLATE/analysis-failed.md`, including:
+            - UTC timestamp
+            - List of analyzed files
+            - Error details
+            - Link to related Action execution logs
+            - Example command for creating the error issue:
+            ```bash
+            echo "$(cat .github/ISSUE_TEMPLATE/analysis-failed.md | envsubst)" > issue_body.md
+            gh issue create \
+                --repo "${REPOSITORY}" \
+                --title "[Python Analysis] Gemini CLI analysis failed - requires manual review" \
+                --body-file issue_body.md \
+                --label "auto-generated,python-quality,analysis-failed,needs-manual-review"
+            rm issue_body.md
+            ```
+
+
+      - name: 'Post Analysis Failure Comment'
+        
+        if: |-
+          ${{ failure() && steps.gemini_analysis.outcome == 'failure' }}
+        uses: 'actions/github-script@v7'
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |-
+            const issueBody = `## ⚠️ Python Code Analysis Failed
+
+            Gemini CLIによるPythonコード分析が失敗しました。
+
+            ### 詳細
+            - **実行時刻**: ${new Date().toISOString()}
+            - **分析対象ファイル**: 
+            - **エラーログ**: [Action実行ログ](${github.server_url}/${github.repository}/actions/runs/${github.run_id})
+
+            このエラーを解決するために、開発チームによる手動確認が必要です。
+
+            ---
+            _このISSUEはGemini CLI分析失敗時に自動生成されました_`;
+
+            github.rest.issues.create({
+              owner: '${{ github.repository }}'.split('/')[0],
+              repo: '${{ github.repository }}'.split('/')[1],
+              title: '[Python Analysis] Gemini CLI analysis failed - requires manual review',
+              body: issueBody,
+              labels: ['auto-generated', 'python-quality', 'analysis-failed', 'needs-manual-review']
+            });
